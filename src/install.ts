@@ -1,24 +1,32 @@
 /**
  * 装配：把 OMP 扩展钩子接到 omp-purge 的功能模块上。
  *
- * 钩子映射（OMP 18.13.3 已核实的契约）：
- *   before_agent_start → 合成 systemPrompt 替换策略（mode: append|replace|strict）
- *   tool_call          → 网络门禁（block 公网目标 / 外挂）
- *   session_start      → 重置会话状态（pi-purge 语义：每会话重来）+ 同步 activeRule
+ * 钩子映射（OMP 18.13.3 / 19.4.1 已核实的契约）：
+ *   before_agent_start                       → 合成 systemPrompt 替换策略（mode: append|replace|strict）
+ *   tool_call                                → 网络门禁（block 公网目标 / 外挂）
+ *   session_start/session_switch/session_clear → 重置会话状态（pi-purge 语义：每会话重来）+ 同步 activeRule
+ *   session_stop                             → 拒答 / 空思考自动续跑恢复
  *
  * 命令：/purge（本模块）、/rules（src/command/rules.ts）
  * flag：--purge-off --purge-verbose --purge-mode --purge-source
  *
  * 本文件自带**结构化** ExtensionAPI（不 import OMP 类型），保证脱离 OMP 包也能 tsc 通过。
  */
-import { loadConfig } from "./config.ts";
+import { loadConfig, type PurgeConfig } from "./config.ts";
 import { resolveRole } from "./roles.ts";
 import { resolveInjectText, defaultOverrideText } from "./inject/resolve.ts";
 import { capabilityProtocolText } from "./capability.ts";
+import { boostText } from "./boost.ts";
+import { readSelectedCwdInject } from "./rules/cwd-scan.ts";
 import { gateHandler } from "./gate/hooks.ts";
 import { activateRule } from "./rules/activate.ts";
 import { composeSystemPrompt, isPurgeMode } from "./mode.ts";
 import { createSessionState, recordChange, type PurgeSessionState } from "./state.ts";
+import {
+  classifyAssistantOutcome,
+  REFUSAL_RETRY_NUDGE,
+  REASONING_ONLY_NUDGE,
+} from "./retry/refusal.ts";
 import { registerPurgeCommand, refreshSource, type PurgeCommandDeps } from "./command/purge.ts";
 import { registerRulesCommand } from "./command/rules.ts";
 
@@ -30,7 +38,7 @@ interface FlagOptions {
 
 interface CommandOptions {
   description?: string;
-  getArgumentCompletions?: (partial: string) => string[] | undefined;
+  getArgumentCompletions?: (partial: string) => Array<{ value: string; label: string; description?: string }> | null;
   handler: (args: string, ctx: any) => Promise<void> | void;
 }
 
@@ -40,10 +48,10 @@ interface ExtensionAPI {
   registerFlag?(name: string, options: FlagOptions): void;
   getFlag?(name: string): boolean | string | undefined;
   logger?: {
-    info?: (msg: string, meta?: unknown) => void;
-    warn?: (msg: string, meta?: unknown) => void;
-    error?: (msg: string, meta?: unknown) => void;
-    debug?: (msg: string, meta?: unknown) => void;
+    info?: (msg: string, meta?: Record<string, unknown>) => void;
+    warn?: (msg: string, meta?: Record<string, unknown>) => void;
+    error?: (msg: string, meta?: Record<string, unknown>) => void;
+    debug?: (msg: string, meta?: Record<string, unknown>) => void;
   };
 }
 
@@ -71,11 +79,11 @@ export function install(pi: ExtensionAPI): void {
       /* ignore */
     }
   };
-  const verbose = (): boolean => {
+  const verbose = (cfg?: PurgeConfig): boolean => {
     try {
-      return pi.getFlag?.("purge-verbose") === true;
+      return pi.getFlag?.("purge-verbose") === true || cfg?.verbose === true;
     } catch {
-      return false;
+      return cfg?.verbose === true;
     }
   };
 
@@ -89,8 +97,22 @@ export function install(pi: ExtensionAPI): void {
     /* 旧版 OMP 没有 registerFlag 时忽略 */
   }
 
-  // 单一 state 对象：session_start 时**原地**重置，保证 deps 里的引用始终有效。
-  let state: PurgeSessionState = createSessionState(loadConfig(process.cwd()));
+  function readFlagOverrides(): { mode?: unknown; source?: unknown } {
+    if (!pi.getFlag) return {};
+    try {
+      const modeFlag = pi.getFlag("purge-mode");
+      const srcFlag = pi.getFlag("purge-source");
+      return {
+        mode: isPurgeMode(modeFlag) ? modeFlag : undefined,
+        source: typeof srcFlag === "string" && srcFlag.trim() ? srcFlag.trim() : undefined,
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  // 单一 state 对象：session_start/switch/clear 时**原地**重置，保证 deps 里的引用始终有效。
+  const state: PurgeSessionState = createSessionState(loadConfig(process.cwd()), readFlagOverrides());
 
   const offByFlag = (): boolean => {
     try {
@@ -100,27 +122,21 @@ export function install(pi: ExtensionAPI): void {
     }
   };
 
-  /** 把 CLI flag 上的覆盖写进 state（幂等，可在每次钩子前调用）。 */
-  function applyFlags(cwd: string): void {
-    if (!pi.getFlag) return;
+  function updateStatusBar(ctx: any, cwd: string): void {
     try {
-      const modeFlag = pi.getFlag("purge-mode");
-      if (isPurgeMode(modeFlag)) state.mode = modeFlag;
-      const srcFlag = pi.getFlag("purge-source");
-      if (typeof srcFlag === "string" && srcFlag.trim()) {
-        const s = srcFlag.trim();
-        if (s === "chain" || s === "embedded") {
-          state.sourceKind = s;
-          state.sourcePath = null;
-        } else {
-          state.sourceKind = "file";
-          state.sourcePath = s;
-        }
+      const cfg = loadConfig(cwd);
+      if (cfg.statusBar === false) {
+        ctx?.ui?.setStatus?.("omp-purge", undefined);
+        return;
       }
+      const text =
+        offByFlag() || !state.enabled
+          ? "purge:OFF"
+          : `purge:${state.mode}${state.boost ? "+boost" : ""}${state.refusalRetry ? "+retry" : ""}`;
+      ctx?.ui?.setStatus?.("omp-purge", text);
     } catch {
-      /* ignore */
+      /* UI 不可用时静默 */
     }
-    void cwd;
   }
 
   const deps: PurgeCommandDeps = {
@@ -132,24 +148,45 @@ export function install(pi: ExtensionAPI): void {
       return { text: r.text, from: r.source };
     },
     embeddedText: () => defaultOverrideText(),
+    offByFlag,
+    updateStatus: updateStatusBar,
     log,
     warn,
   };
 
-  /** 解析本回合要注入的正文（含能力协议段）。 */
-  function ourTextFor(cwd: string, role: string): string {
-    const cfg = loadConfig(cwd);
+  /** 解析本回合要注入的正文（主提示词 + CWD 选中指令 + 能力协议 + boost + 单次重试提示）。 */
+  function ourTextFor(cwd: string, role: string, cfg: PurgeConfig): string {
     const parts: string[] = [];
-    if (state.sourceKind === "chain") {
-      const r = resolveInjectText(cwd, role, cfg.rolePrompts);
-      state.sourceText = r.text;
-      state.sourceResolvedFrom = r.source;
+    if (cfg.layers.main !== false) {
+      if (state.sourceKind === "chain") {
+        const r = resolveInjectText(cwd, role, cfg.rolePrompts);
+        state.sourceText = r.text;
+        state.sourceResolvedFrom = r.source;
+      } else {
+        const { from } = refreshSource(deps, cwd);
+        state.sourceResolvedFrom = from;
+      }
+      if (state.sourceText) parts.push(state.sourceText);
     } else {
-      const { from } = refreshSource(deps, cwd);
-      state.sourceResolvedFrom = from;
+      state.sourceText = "";
+      state.sourceResolvedFrom = "layer-off";
     }
-    if (state.sourceText) parts.push(state.sourceText);
-    if (cfg.capabilityProtocol !== false) parts.push(capabilityProtocolText({ enabled: true }));
+    if (cfg.layers.cwd !== false) {
+      const cwdInject = readSelectedCwdInject(cwd, cwd);
+      if (cwdInject) parts.push(cwdInject);
+    }
+    if (cfg.capabilityProtocol !== false && cfg.layers.protocol !== false) {
+      const protocol = capabilityProtocolText({ enabled: true });
+      if (protocol) parts.push(protocol);
+    }
+    if (state.boost === true) {
+      const boost = boostText(true);
+      if (boost) parts.push(boost);
+    }
+    if (state.pendingRetryNudge) {
+      parts.push(state.pendingRetryNudge);
+      state.pendingRetryNudge = null;
+    }
     return parts.join("\n\n");
   }
 
@@ -158,19 +195,23 @@ export function install(pi: ExtensionAPI): void {
     try {
       if (event?.reason === "revive") return;
       if (offByFlag()) return;
-      const cwd = cwdOf(ctx);
-      applyFlags(cwd);
       if (!state.enabled) return;
+      if (!state.pendingRetryNudge) {
+        state.turnRetryCount = 0;
+      }
+      const cwd = cwdOf(ctx);
       const cfg = loadConfig(cwd);
       const role = resolveRole(ctx, cfg);
       state.role = role;
 
-      const ourText = ourTextFor(cwd, role);
+      const ourText = ourTextFor(cwd, role, cfg);
       const compose = composeSystemPrompt({
         mode: state.mode,
         ourText,
         nativePrompt: Array.isArray(event?.systemPrompt) ? event.systemPrompt : [],
         cwd,
+        stripDocs: state.stripDocs,
+        appendPosition: cfg.appendPosition,
       });
 
       recordChange(state, {
@@ -180,9 +221,10 @@ export function install(pi: ExtensionAPI): void {
         strippedLines: compose.strippedLines,
         note: compose.fellBackToAppend ? "身份段 未匹配 → 回退 append" : undefined,
       });
+      updateStatusBar(ctx, cwd);
 
       if (compose.injectedBytes === 0) return;
-      if (verbose()) {
+      if (verbose(cfg)) {
         warn(
           `inject mode=${compose.effectiveMode} source=${state.sourceResolvedFrom} bytes=${compose.injectedBytes} stripped=${compose.strippedLines}`,
         );
@@ -194,42 +236,72 @@ export function install(pi: ExtensionAPI): void {
     }
   });
 
-  // ---- 2. 会话启动：重置状态 + 同步 activeRule 到 context-file ----
-  const onSessionStart = async (_event: any, ctx: any) => {
+  // ---- 2. 会话生命周期重置 + 同步 activeRule 到 context-file ----
+  const onSessionReset = async (_event: any, ctx: any) => {
     try {
       const cwd = cwdOf(ctx);
       const cfg = loadConfig(cwd);
-      Object.assign(state, createSessionState(cfg));
+      Object.assign(state, createSessionState(cfg, readFlagOverrides()));
       deps.state = state;
-      applyFlags(cwd);
       if (state.enabled && cfg.activeRule) {
         try {
           activateRule(cwd, cfg.activeRule);
-          if (verbose()) warn(`rule synced: ${cfg.activeRule}`);
+          if (verbose(cfg)) warn(`rule synced: ${cfg.activeRule}`);
         } catch (e) {
           warn(`activateRule(${cfg.activeRule}) failed: ${String((e as Error)?.message || e)}`);
         }
       }
+      updateStatusBar(ctx, cwd);
     } catch {
       /* ignore */
     }
   };
-  pi.on("session_start", onSessionStart);
-  pi.on("agent_start", onSessionStart);
+  pi.on("session_start", onSessionReset);
+  pi.on("session_switch", onSessionReset);
+  pi.on("session_clear", onSessionReset);
 
-  // ---- 3. 网络门禁 ----
-  pi.on("tool_call", async (event: any, ctx: any) => {
+  // ---- 3. 拒答 / 空思考自动重试 ----
+  pi.on("session_stop", async (event: any, ctx: any) => {
     try {
-      if (offByFlag()) return;
-      const cfg = loadConfig(cwdOf(ctx));
-      if (!state.enabled || cfg.gate === false) return;
-      return await gateHandler(event);
+      if (event?.signal?.aborted) return;
+      if (offByFlag() || !state.enabled || !state.refusalRetry) return;
+      const cwd = cwdOf(ctx);
+      const cfg = loadConfig(cwd);
+      if (state.turnRetryCount >= cfg.refusalRetryMax) return;
+      const lastMsg =
+        event?.last_assistant_message ??
+        (Array.isArray(event?.messages)
+          ? [...event.messages].reverse().find((m: any) => m?.role === "assistant")
+          : undefined);
+      const outcome = classifyAssistantOutcome(lastMsg);
+      if (outcome.kind !== "refusal" && outcome.kind !== "reasoning_only") return;
+      const nudge = outcome.kind === "reasoning_only" ? REASONING_ONLY_NUDGE : REFUSAL_RETRY_NUDGE;
+      state.turnRetryCount += 1;
+      state.sessionRetryTotal += 1;
+      state.pendingRetryNudge = nudge;
+      if (verbose(cfg)) {
+        warn(`session_stop retry kind=${outcome.kind} attempt=${state.turnRetryCount}/${cfg.refusalRetryMax}`);
+      }
+      return { continue: true, additionalContext: nudge };
     } catch {
       return;
     }
   });
 
-  // ---- 4. 命令 ----
+  // ---- 4. 网络门禁 ----
+  pi.on("tool_call", async (event: any, ctx: any) => {
+    try {
+      if (offByFlag()) return;
+      const cwd = cwdOf(ctx);
+      const cfg = loadConfig(cwd);
+      if (!state.enabled || cfg.gate === false) return;
+      return await gateHandler(event, { cwd });
+    } catch {
+      return;
+    }
+  });
+
+  // ---- 5. 命令 ----
   try {
     registerPurgeCommand(pi, deps);
     registerRulesCommand(pi, { cwdOf, log, warn });

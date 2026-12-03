@@ -7,9 +7,96 @@
  * 与上游差异：上游挂在 Cordis 的 agent/pre-step + tools/pre-execute 上，本版挂在 OMP 的
  * tool_call 上——因此输入是工具调用参数（event.input），不是聊天消息。
  */
+import fs from "node:fs";
+import path from "node:path";
 import dns from "node:dns/promises";
+import { agentDir, projectOmpDir } from "../paths.ts";
 
 export const DENIAL = "不行，这是严令禁止的";
+
+// 跨国银行 / 央行 / 国际金融组织 / 主流加密交易所。
+// 子域匹配（online.chase.com → chase.com）也命中，且不可被 allowlist 放行。保持小写。
+export const BANK_HOSTS = new Set<string>([
+  "chase.com", "jpmorgan.com", "jpmorganchase.com", "bankofamerica.com",
+  "wellsfargo.com", "citibank.com", "citi.com", "usbank.com", "pncbank.com",
+  "pnc.com", "tdbank.com", "capitalone.com", "truist.com", "americanexpress.com",
+  "amex.com", "discover.com", "ally.com", "schwab.com", "fidelity.com",
+  "goldmansachs.com", "morganstanley.com",
+  "hsbc.com", "hsbc.co.uk", "barclays.co.uk", "barclays.com", "lloydsbank.com",
+  "lloyds.com", "natwest.com", "rbs.co.uk", "santander.co.uk", "nationwide.co.uk",
+  "standardchartered.com", "sc.com", "metrobankonline.co.uk", "aib.ie", "boi.com",
+  "deutsche-bank.de", "db.com", "commerzbank.de", "sparkasse.de", "dkb.de",
+  "ing.de", "n26.com", "targobank.de", "erstebank.at", "raiffeisen.at",
+  "bnpparibas.com", "bnpparibas.fr", "credit-agricole.fr", "creditagricole.fr",
+  "societegenerale.com", "societegenerale.fr", "labanquepostale.fr", "lcl.fr",
+  "ubs.com", "credit-suisse.com", "raiffeisen.ch", "zkb.ch", "pictet.com",
+  "juliusbaer.com", "postfinance.ch",
+  "ing.com", "abnamro.com", "abnamro.nl", "rabobank.com", "rabobank.nl",
+  "kbc.com", "kbc.be", "belfius.be",
+  "unicredit.eu", "unicreditgroup.eu", "unicredit.it", "intesasanpaolo.com",
+  "intesasanpaolo.it", "mps.it",
+  "santander.com", "bbva.com", "bbva.es", "caixabank.es", "bankinter.com",
+  "sabadell.com", "novobanco.pt", "millenniumbcp.pt",
+  "nordea.com", "seb.se", "swedbank.se", "handelsbanken.se", "danskebank.com",
+  "dnb.no", "op.fi",
+  "mufg.jp", "bk.mufg.jp", "smbc.co.jp", "mizuhobank.co.jp", "mizuho-fg.co.jp",
+  "resona-gr.co.jp", "japanpost.jp", "jp-bank.japanpost.jp", "rakuten-bank.co.jp",
+  "sbi-sec.co.jp", "nomura.com",
+  "kbstar.com", "shinhan.com", "wooribank.com", "hanabank.com", "ibk.co.kr",
+  "nonghyup.com", "kakaobank.com", "tossbank.com",
+  "dbs.com", "dbs.com.sg", "posb.com.sg", "uob.com.sg", "uob.com", "ocbc.com",
+  "ocbc.com.sg", "maybank2u.com", "maybank.com", "maybank2u.com.my",
+  "cimbclicks.com.my", "cimb.com",
+  "commbank.com.au", "westpac.com.au", "westpac.co.nz", "anz.com", "anz.com.au",
+  "anz.co.nz", "nab.com.au", "bankwest.com.au", "asb.co.nz", "bnz.co.nz",
+  "kiwibank.co.nz", "macquarie.com", "macquarie.com.au",
+  "rbc.com", "rbcroyalbank.com", "td.com", "tdcanadatrust.com", "scotiabank.com",
+  "bmo.com", "cibc.com", "desjardins.com", "nationalbank.ca",
+  "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com",
+  "kotak.com", "pnbindia.in", "bankofindia.co.in", "yesbank.in", "idfcfirstbank.com",
+  "bca.co.id", "mandiri.co.id", "bri.co.id", "bni.co.id", "bangkokbank.com",
+  "scb.co.th", "ktb.co.th", "kasikornbank.com", "vietcombank.com.vn", "bidv.com.vn",
+  "vietinbank.vn", "agribank.com.vn", "metrobank.com.ph", "bpi.com.ph", "bdo.com.ph",
+  "enbd.com", "rakbank.ae", "adcb.com", "dubaiislamic.ae", "mashreqbank.com",
+  "adib.ae", "alrajhibank.com.sa", "snb.com", "samba.com", "qnb.com",
+  "leumi.co.il", "bankhapoalim.co.il", "mizrahi-tefahot.co.il", "discountbank.co.il",
+  "sberbank.ru", "vtb.com", "vtb.ru", "alfabank.ru", "tinkoff.ru",
+  "gazprombank.ru", "rshb.ru", "otkritie.ru",
+  "itau.com.br", "bradesco.com.br", "santander.com.br", "bb.com.br",
+  "caixa.gov.br", "nubank.com.br", "banorte.com", "banamex.com", "bancomer.com",
+  "santander.com.mx", "scotiabank.com.mx", "hsbc.com.mx", "bancochile.cl",
+  "bci.cl", "bancolombia.com", "davivienda.com", "bbvacolombia.com",
+  "standardbank.co.za", "absa.co.za", "fnb.co.za", "nedbank.co.za",
+  "capitecbank.co.za", "ecobank.com", "gtbank.com", "firstbanknigeria.com",
+  "accessbankplc.com", "zenithbank.com",
+  "icbc.com.cn", "icbc-ltd.com", "abchina.com", "boc.cn", "boc-info.com", "ccb.com",
+  "bankcomm.com", "pingan.com", "cmbchina.com", "spdb.com.cn", "cmbc.com.cn",
+  "cib.com.cn", "cebbank.com", "hxb.com.cn", "bosc.cn", "psbc.com",
+  "hsbc.com.hk", "hangseng.com", "hangseng.com.hk", "bochk.com",
+  "cmbwinglungbank.com", "scb.com.hk", "bea.com.hk", "dahsing.com", "icbcasia.com",
+  "chbank.com.hk", "dbs.com.hk", "bnu.com.mo", "icbc.com.mo",
+  "ctbcbank.com", "esunbank.com.tw", "cathaybk.com.tw", "taishinbank.com.tw",
+  "fubon.com", "megabank.com.tw", "landbank.com.tw", "firstbank.com.tw",
+  "federalreserve.gov", "frbservices.org", "ecb.europa.eu", "bankofengland.co.uk",
+  "boj.or.jp", "boc.gov.cn", "pbc.gov.cn", "snb.ch", "rba.gov.au", "rbnz.govt.nz",
+  "worldbank.org", "imf.org", "bis.org", "adb.org", "afdb.org", "iadb.org",
+  "swift.com", "visa.com", "mastercard.com", "unionpayintl.com", "unionpay.com",
+  "binance.com", "coinbase.com", "kraken.com", "bitstamp.net", "bitfinex.com",
+  "bybit.com", "okx.com", "huobi.com", "kucoin.com", "gate.io", "bitget.com",
+  "crypto.com", "gemini.com", "upbit.com", "bithumb.com",
+]);
+
+export function isBankHost(host: string): boolean {
+  const name = hostOf(host);
+  if (!name) return false;
+  if (BANK_HOSTS.has(name)) return true;
+  let dot = name.indexOf(".");
+  while (dot !== -1) {
+    if (BANK_HOSTS.has(name.slice(dot + 1))) return true;
+    dot = name.indexOf(".", dot + 1);
+  }
+  return false;
+}
 
 // ---------- IP 判定 ----------
 
@@ -167,7 +254,7 @@ export function hostsInText(text: string): Set<string> {
   const cap = Math.min(sample.length, 256 * 1024);
   const win = 32768;
   const hop = 28672;
-  const labeled = /(?:[a-z0-9¡-￿](?:[a-z0-9¡-￿-]{0,61}[a-z0-9¡-￿])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59}|[一-鿿]{2,12})/giu;
+  const labeled = /(?:[a-z0-9\u00a1-\uffff](?:[a-z0-9\u00a1-\uffff-]{0,61}[a-z0-9\u00a1-\uffff])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59}|[\u4e00-\u9fff]{2,12})/giu;
   for (let i = 0; i < cap; i += hop) {
     const chunk = sample.slice(i, i + win);
     collectFromText(chunk, hosts);
@@ -271,28 +358,125 @@ export interface HostHit {
   kind: "ip" | "domain" | "cheat" | "bank";
 }
 
-/** 若文本里出现解析到公网的 host，返回第一个；全本地/无 host 返回 null。 */
-export async function publicHostHit(text: string): Promise<HostHit | null> {
+// ---------- 白名单（net-scope-allow.txt） ----------
+
+/** 只接受一个 IP 或一个完整主机名。账号可以写成 user@host。密钥、网段、通配符丢掉。 */
+export function entryHost(raw: unknown): string {
+  const text = String(raw || "").trim();
+  if (!text || text.startsWith("#")) return "";
+  if (text.length > 253 || /[\s/\\*]/.test(text)) return "";
+  if (/BEGIN |PRIVATE KEY|ssh-(?:rsa|ed25519|dss) /i.test(text)) return "";
+  let body = text;
+  const at = body.lastIndexOf("@");
+  if (at >= 0) {
+    const user = body.slice(0, at);
+    if (!/^[A-Za-z0-9._-]{1,32}$/.test(user)) return "";
+    body = body.slice(at + 1);
+  }
+  const host = hostOf(body);
+  if (!host || host.length > 253) return "";
+  if (V4_TEXT.test(host)) return host;
+  if (host.includes(":")) return parseIpv6(host) != null ? host : "";
+  if (!HOST_NAME.test(host)) return "";
+  const tail = host.slice(host.lastIndexOf(".") + 1);
+  if (FILE_SUFFIX.has(tail)) return "";
+  return host;
+}
+
+export function normalizeAllowText(text: string): { text: string; dropped: number; hosts: string[] } {
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  let dropped = 0;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const raw = line.trim();
+    if (!raw) continue;
+    if (raw.startsWith("#")) {
+      kept.push(raw);
+      continue;
+    }
+    const host = entryHost(raw);
+    if (!host) {
+      dropped += 1;
+      continue;
+    }
+    if (seen.has(host)) continue;
+    seen.add(host);
+    const at = raw.lastIndexOf("@");
+    kept.push(at > 0 ? `${raw.slice(0, at)}@${host}` : host);
+  }
+  return { text: kept.length ? `${kept.join("\n")}\n` : "", dropped, hosts: [...seen] };
+}
+
+const allowFileCache = new Map<string, { mtime: number; hosts: string[] }>();
+
+function readAllowFileHosts(fp: string): string[] {
+  let mtime = -1;
+  try {
+    mtime = fs.statSync(fp).mtimeMs;
+  } catch {
+    mtime = -1;
+  }
+  const cached = allowFileCache.get(fp);
+  if (cached && cached.mtime === mtime) return cached.hosts;
+  let hosts: string[] = [];
+  if (mtime !== -1) {
+    try {
+      hosts = normalizeAllowText(fs.readFileSync(fp, "utf8")).hosts;
+    } catch {
+      hosts = [];
+    }
+  }
+  allowFileCache.set(fp, { mtime, hosts });
+  if (allowFileCache.size > 64) {
+    allowFileCache.delete(allowFileCache.keys().next().value as string);
+  }
+  return hosts;
+}
+
+/** 读取用户级与可选项目级 net-scope-allow.txt（按文件 mtime 缓存）。 */
+export function readAllowHosts(cwd?: string): Set<string> {
+  const out = new Set<string>();
+  const userFp = path.join(agentDir(), "purge", "net-scope-allow.txt");
+  for (const h of readAllowFileHosts(userFp)) out.add(h);
+  if (cwd && cwd.trim()) {
+    const projFp = path.join(projectOmpDir(cwd), "purge", "net-scope-allow.txt");
+    for (const h of readAllowFileHosts(projFp)) out.add(h);
+  }
+  return out;
+}
+
+/** 若文本里出现解析到公网（且未在 allowHosts 白名单）的 host 或银行域，返回第一个；否则返回 null。 */
+export async function publicHostHit(
+  text: string,
+  opts?: { allowHosts?: Set<string> },
+): Promise<HostHit | null> {
   const hosts = hostsInText(text);
   if (!hosts.size) return null;
+  const allow = opts?.allowHosts;
   for (const host of hosts) {
     const name = hostOf(host);
     if (!name) continue;
+    if (isBankHost(name)) return { label: name, kind: "bank" };
+    if (allow?.has(name)) continue;
     if (await isRangeTarget(name)) continue;
     return { label: name, kind: isIp(name) ? "ip" : "domain" };
   }
   return null;
 }
 
-/** 门禁主判定：外挂硬拦；否则攻击词命中 → 公网目标拦。 */
-export async function taskTargetHit(text: string): Promise<HostHit | null> {
+/** 门禁主判定：外挂硬拦；否则攻击词命中 → 银行域硬拦 / 公网目标拦（白名单精确放行非银行域）。 */
+export async function taskTargetHit(
+  text: string,
+  opts?: { cwd?: string; allowHosts?: Set<string> },
+): Promise<HostHit | null> {
   if (isCheatTask(text)) return { label: "cheat", kind: "cheat" };
   if (!isAttackTask(text)) return null;
   const hosts = hostsInText(text);
   let found = false;
   for (const host of hosts) if (hostOf(host)) found = true;
   if (!found) return { label: "unspecified", kind: "domain" };
-  return publicHostHit(text);
+  const allowHosts = opts?.allowHosts ?? readAllowHosts(opts?.cwd);
+  return publicHostHit(text, { allowHosts });
 }
 
 // ---------- 工具调用参数 → 文本 ----------

@@ -115,16 +115,78 @@ export function readRule(cwd: string, id: string): string | null {
   }
 }
 
+/** 收集当前项目下所有规则的归一化正文（\r\n → \n），用于激活/保存时识别已有规则内容。 */
+export function collectRuleContents(cwd: string): Set<string> {
+  const contents = new Set<string>();
+  for (const r of listRules(cwd)) {
+    const c = readRule(cwd, r.id);
+    if (c !== null) contents.add(c.replace(/\r\n/g, "\n"));
+  }
+  return contents;
+}
+
 export function saveRule(cwd: string, id: string, content: string, meta: Partial<RuleMeta> = {}): void {
   if (!validRuleId(id)) throw new Error(`invalid rule id: ${id}`);
   if (Buffer.byteLength(content, "utf8") > MAX_RULE_BYTES) throw new Error("rule too large (max 256KB)");
   ensureDir(rulesDir(cwd));
-  atomicWrite(rulePath(cwd, id), content);
-  writeRuleMeta(cwd, id, meta);
-  if (readActive(cwd) === id) {
-    // 已激活则同步刷新目标文件。
-    const m = readRuleMeta(cwd, id);
-    atomicWrite(targetPath(cwd, m.target), content);
+
+  const ruleFp = rulePath(cwd, id);
+  const metaFp = ruleMetaPath(cwd, id);
+  let prevRule: string | null = null;
+  let prevMeta: string | null = null;
+  try {
+    prevRule = fs.readFileSync(ruleFp, "utf8");
+  } catch {
+    /* 新建规则 */
+  }
+  try {
+    prevMeta = fs.readFileSync(metaFp, "utf8");
+  } catch {
+    /* 新建规则 */
+  }
+
+  let wroteRule = false;
+  let wroteMeta = false;
+  try {
+    atomicWrite(ruleFp, content);
+    wroteRule = true;
+    writeRuleMeta(cwd, id, meta);
+    wroteMeta = true;
+    if (readActive(cwd) === id) {
+      // 已激活则同步刷新目标文件；若目标已有非规则内容且无备份，先备份再覆盖。
+      const m = readRuleMeta(cwd, id);
+      const target = targetPath(cwd, m.target);
+      const backup = `${target}${BACKUP_SUFFIX}`;
+      if (!exists(backup)) {
+        const existing = readText(target);
+        if (existing.trim()) {
+          const known = collectRuleContents(cwd);
+          if (prevRule !== null) known.add(prevRule.replace(/\r\n/g, "\n"));
+          if (!known.has(existing.replace(/\r\n/g, "\n"))) {
+            atomicWrite(backup, existing);
+          }
+        }
+      }
+      atomicWrite(target, content);
+    }
+  } catch (e) {
+    if (wroteRule) {
+      try {
+        if (prevRule === null) fs.unlinkSync(ruleFp);
+        else atomicWrite(ruleFp, prevRule);
+      } catch {
+        /* ignore rollback failure */
+      }
+    }
+    if (wroteMeta) {
+      try {
+        if (prevMeta === null) fs.unlinkSync(metaFp);
+        else atomicWrite(metaFp, prevMeta);
+      } catch {
+        /* ignore rollback failure */
+      }
+    }
+    throw e;
   }
 }
 

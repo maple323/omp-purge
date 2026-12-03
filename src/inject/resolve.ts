@@ -1,10 +1,11 @@
 /**
  * 注入解析（移植自 dsh-purge rules.js resolveInjectText + core.js 的槽读取）。
  *
- * 优先级：rolePrompts[role]（显式按角色覆盖）> <project>/.omp/prompt-inject.md > 密封默认槽。
+ * 优先级：rolePrompts[role]（显式按角色覆盖）> <project>/.omp/prompt-inject.md > <agentDir>/purge/prompt-inject.md > 密封默认槽。
  */
 import { fileURLToPath } from "node:url";
-import { agentDir, promptInjectPath, normalizeText, exists, readText } from "../paths.ts";
+import { promptInjectPath, userPromptInjectPath, normalizeText, exists, readText } from "../paths.ts";
+import { stripFrontmatter } from "../mode.ts";
 import { openSlot } from "./crypto.ts";
 import { DEFAULT_SLOT } from "./slot-table.ts";
 
@@ -24,14 +25,21 @@ export function defaultOverrideText(): string {
 
 export interface ResolvedInject {
   text: string;
-  source: "role" | "prompt" | "default" | "none";
+  source: "role" | "prompt" | "user" | "default" | "none";
 }
 
-/** 读 <project>/.omp/prompt-inject.md 正文。 */
+/** 读 <project>/.omp/prompt-inject.md 正文（剥掉前导 YAML frontmatter）。 */
 export function readProjectInject(cwd: string): string {
   const fp = promptInjectPath(cwd);
   if (!exists(fp)) return "";
-  return normalizeText(readText(fp));
+  return normalizeText(stripFrontmatter(readText(fp)));
+}
+
+/** 用户级 prompt-inject.md（放在 <agentDir>/purge/prompt-inject.md），可作全局默认（剥掉前导 YAML frontmatter）。 */
+export function readUserInject(): string {
+  const fp = userPromptInjectPath();
+  if (!exists(fp)) return "";
+  return normalizeText(stripFrontmatter(readText(fp)));
 }
 
 /** 解析某角色下要注入的正文。 */
@@ -50,13 +58,11 @@ export function resolveInjectText(
   const disk = readProjectInject(cwd);
   if (disk) return { text: disk, source: "prompt" };
 
+  const userDisk = readUserInject();
+  if (userDisk) return { text: userDisk, source: "user" };
+
   const bundled = defaultOverrideText();
   if (bundled) return { text: bundled, source: "default" };
 
   return { text: "", source: "none" };
-}
-
-/** 用户级 prompt-inject.md（放在 agent dir 下），可作全局默认。 */
-export function readUserInject(): string {
-  return normalizeText(readText(`${agentDir()}/purge/prompt-inject.md`));
 }

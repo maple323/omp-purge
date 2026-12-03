@@ -6,18 +6,22 @@ Ports [dsh-purge](https://github.com/YuJunZhiXue/dsh-purge) and
 extension**.
 
 > This repository is a derivative of both upstreams.
-> **dsh-purge** by YuJunZhiXue (Apache-2.0) supplies the prompt injection chain,
-> rule sets, network gate, capability protocol, and sealed-slot codec.
-> **pi-purge** by ZiChuanLan (MIT) supplies the `/purge` command concept, the
-> three composition modes, the per-session toggle, and the identity-stripping
-> behavior. See [NOTICE](./NOTICE) for the full attribution and module mapping.
+> **dsh-purge** by YuJunZhiXue (Apache-2.0) and v1.7.26 enhancements by
+> kingcharleslzy-ai supply the prompt injection chain, rule sets, network gate
+> (`BANK_HOSTS` + allowlist), capability protocol, `<omp_boost>`, refusal /
+> reasoning-only retry, and sealed-slot codec.
+> **pi-purge** / **agent-purge** by ZiChuanLan and **@fish-under-sea/magpie-purge**
+> (MIT) supply the `/purge` command concept, the three composition modes,
+> per-session toggle, bilingual identity-stripping, YAML frontmatter stripping,
+> `appendPosition`, and status-bar UX. See [NOTICE](./NOTICE) for the full
+> attribution and module mapping.
 
 English | [简体中文](./README.zh-CN.md)
 
 ## What OMP is
 
 OMP is the [`@oh-my-pi/pi-coding-agent`](https://www.npmjs.com/package/@oh-my-pi/pi-coding-agent)
-package (`>= 18.13.3`), driven by the `omp` CLI from
+package (`>= 18.13.3`, verified on `19.4.1`), driven by the `omp` CLI from
 <https://github.com/can1357/oh-my-pi> (MIT, homepage <https://omp.sh>).
 
 It is a **pi-family agent**: a Rust/TS core plus a native TypeScript extension
@@ -28,14 +32,15 @@ the documented API, not by rewriting the agent's source.
 
 | # | Capability | Implementation |
 |---|---|---|
-| 1 | **`/purge` command + three modes** | `pi.registerCommand("purge", …)`; `src/mode.ts` composes the returned prompt as `append`, `replace`, or `strict` |
-| 2 | **Prompt injection chain** | `before_agent_start` returns a `systemPrompt` override. Priority: `rolePrompts[role]` > `<project>/.omp/prompt-inject.md` > sealed built-in default |
-| 3 | **Rule sets + `/rules`** | Activating writes `rules/<id>.md` into `<project>/.omp/AGENTS.md` (OMP native context file) with a `.omp-purge-rule.bak` backup and restore |
-| 4 | **Network gate** | `tool_call` hook: resolve host → IP, allow only loopback / RFC1918; block attack-word requests aimed at public hosts; hard-block cheat tasks |
-| 5 | **Capability protocol** | Appends "read the skill/MCP catalog, then call what matches the task" |
-| 6 | **Role routing** | Reads the current OMP model, maps it to a role (`default` / `smol` / `slow` / `plan` / …), and picks the prompt variant |
-| 7 | **Sealed default prompt** | AES-256-GCM + deflate slot in `src/inject/slot-table.ts`; the plaintext source is not shipped by `files` in `package.json` |
-| 8 | **Not ported: host patching, dock UI** | OMP is a Rust/TS core with no patchable JS host and no plugin dock equivalent. Documented here rather than silently dropped |
+| 1 | **`/purge` command + three modes** | `pi.registerCommand("purge", …)` with `AutocompleteItem[] \| null` completions and `ui.setStatus` pill; `src/mode.ts` composes `append` (`after`/`before`), `replace` (with optional `stripDocs`), or `strict`, stripping leading YAML frontmatter from prompt files |
+| 2 | **Prompt injection chain** | `before_agent_start` returns a `systemPrompt` override. Priority: `rolePrompts[role]` > `<project>/.omp/prompt-inject.md` > `<agentDir>/purge/prompt-inject.md` > sealed built-in default |
+| 3 | **Rule sets + `/rules`** | Activating writes `rules/<id>.md` into `<project>/.omp/AGENTS.md` (or `CLAUDE.md`) with `.omp-purge-rule.bak` backup & restore (guarded against overwriting backups on rule-to-rule switches), plus `/rules scan` and CWD selection injection |
+| 4 | **Network gate + allowlist + bank hard-block** | `tool_call` hook: resolve host → IP (with Unicode/IDN support), allow loopback / RFC1918 and exact hosts listed in `net-scope-allow.txt`; hard-block `BANK_HOSTS` (even if allowlisted) and cheat tasks |
+| 5 | **Capability protocol & `<omp_boost>`** | Appends the capability-selection section (`capabilityProtocol` / `layers.protocol`) and optional `<omp_boost>` tail block (`boost` / `/purge boost`) |
+| 6 | **Refusal & reasoning-only auto-retry** | `session_stop` classifies thin refusals and `reasoning_only` turns (with false-positive guards) and returns `{ continue: true, additionalContext }` up to `refusalRetryMax` |
+| 7 | **Role routing** | Reads the current OMP model, maps it to a role (`default` / `smol` / `slow` / `plan` / …), and picks the prompt variant |
+| 8 | **Sealed default prompt** | AES-256-GCM + deflate slot in `src/inject/slot-table.ts`; the plaintext source is not shipped by `files` in `package.json` |
+| 9 | **Not ported: host patching, dock UI** | OMP is a Rust/TS core with no patchable JS host and no plugin dock equivalent. Documented here rather than silently dropped |
 
 Approval bypass in dsh-purge was implemented by patching the host source. OMP
 has no such seam, so omp-purge only uses the supported `tool_call` gate; it does
@@ -43,16 +48,18 @@ not weaken the agent's approval policy.
 
 ## Verified extension API
 
-These facts were verified by reading
-`@oh-my-pi/pi-coding-agent@18.13.3`,
-`src/extensibility/extensions/types.ts`. See
+These facts were verified by reading `@oh-my-pi/pi-coding-agent@19.4.1`
+(`src/extensibility/extensions/types.ts`, `src/extensibility/shared-events.ts`)
+and `@oh-my-pi/pi-tui` (`src/autocomplete.ts`). See
 [docs/omp-extension-api.md](./docs/omp-extension-api.md) for the raw reference.
 
 | Contract | Verified signature / behavior |
 |---|---|
 | **Entry** | `export default function (pi: ExtensionAPI)` — a sync or async factory, called at load, sequentially after the concurrent import phase. Session actions are unavailable at load. |
 | **Inject** | `pi.on("before_agent_start", (event, ctx) => ({ systemPrompt: string[] }))`. `event.systemPrompt: string[]`; `event.reason: "prompt" \| "revive"` (the result is discarded for `revive`). The returned `systemPrompt` is a **replacement policy** applied to the next request and its continuations until the next preparation, chained in registration order. `ctx.getSystemPrompt(): string[]` reads the current prompt. |
-| **Commands** | `pi.registerCommand(name, { description?, getArgumentCompletions?, handler })` |
+| **Session lifecycle** | `session_start`, `session_switch`, `session_clear` reset per-session state (`agent_start` fires on every user prompt, so it is **not** used for session reset). |
+| **Continuation** | `pi.on("session_stop", (event, ctx) => ({ continue?: boolean, additionalContext?: string }))` lets the extension schedule a continuation turn before settling. |
+| **Commands & UI** | `pi.registerCommand(name, { description?, getArgumentCompletions?: (prefix) => AutocompleteItem[] \| null, handler })` where `item.value` replaces the full `argumentPrefix`. `ctx.ui.editor(title, prefill?)` / `ctx.ui.input(title, placeholder?)` take positional args; `ctx.ui.setStatus(key, text)` updates the footer status pill. |
 | **Flags** | `pi.registerFlag(name, { description?, type: "boolean" \| "string", default? })`; `pi.getFlag(name): boolean \| string \| undefined` |
 | **Tool gate** | `pi.on("tool_call", (event, ctx) => ({ block?, reason?, input?, additionalContext? }))`. A returned `input` is last-wins and replaces the exec args; `block` short-circuits. |
 | **Discovery** | `<cwd>/.omp/extensions/*.{ts,js}` (cwd only, no walk-up) and `<agentDir>/extensions/*.{ts,js}` (default `~/.omp/agent/extensions`; profile `~/.omp/profiles/<name>/agent/extensions`). A directory entry resolves `index.ts` / `index.js`, or a `package.json` carrying `omp.extensions` (legacy `pi.extensions`). Explicit `-e` / `--extension <path>`. Disable with `disabledExtensions: ["extension-module:omp-purge"]`. |
@@ -90,35 +97,40 @@ the current session only and does not rewrite `config.json`.
 |---|---|
 | `/purge` | Toggle injection on/off for this session |
 | `/purge on` / `/purge off` | Set the session toggle explicitly |
-| `/purge status` | Show enabled state, mode, source, resolved role, active rule, and rule sync state; in `replace` mode it also reports whether the identity line was matched |
+| `/purge status` | Show enabled state, mode, `appendPosition`, `stripDocs`, source, `boost`, `refusalRetry` counters, live active rule & sync state, `allowHosts` count, CWD selection count, and last turn summary |
 | `/purge mode append\|replace\|strict` | Switch the composition mode for this session |
 | `/purge source <path>\|chain\|embedded` | Override where the injected text is read from: an explicit file path, the normal priority chain, or the sealed built-in prompt |
+| `/purge boost [on\|off]` | Toggle or set the `<omp_boost>` tail block for this session |
+| `/purge retry [on\|off]` | Toggle or set `session_stop` refusal/reasoning-only auto-retry for this session |
 | `/purge reload` | Re-read config / inject sources and rebuild the prompt |
 | `/purge help` | Command help |
 
 | Rule command | Effect |
 |---|---|
-| `/rules list` | List rules in `<project>/.omp/rules/` |
-| `/rules use <id>` | Activate a rule: write it into `.omp/AGENTS.md` (backing up the original) |
-| `/rules create <id>` | Create an empty rule file |
+| `/rules [list]` | List rules in `<project>/.omp/rules/` and target sync state |
+| `/rules use <id>` | Activate a rule: write it into `.omp/AGENTS.md` (or `.claude/CLAUDE.md`), backing up pre-existing non-rule content |
+| `/rules create <id> [target]` | Create a rule (`target` defaults to `AGENTS.md`, or `CLAUDE.md`) via editor prompt or print manual path instructions in headless mode |
 | `/rules delete <id>` | Delete a rule; if it is active, clear the active state |
 | `/rules reset` | Restore every backed-up target and clear the active rule |
+| `/rules scan` | Scan `cwd` → repo root for `AGENTS.md` / `CLAUDE.md` files and show selection status |
 | `/rules help` | Command help |
 
 ## The three modes
 
 | Mode | Composed prompt | Notes |
 |---|---|---|
-| `append` | Our text appended **after** the native prompt array | Default and safest; mirrors dsh-purge's post-prompt behavior |
-| `replace` | Our text, then the native prompt with its identity line removed | If the identity line cannot be matched, the extension falls back to `append` and `/purge status` reports it |
+| `append` | Our text appended **after** (or **before**, via `appendPosition`) the native prompt array | Default (`after`) and safest; mirrors dsh-purge's post-prompt behavior |
+| `replace` | Our text, then the native prompt with its identity line removed (and `# Tool Inventory` removed if `stripDocs: true`) | If the identity line cannot be matched, the extension falls back to `append` and `/purge status` reports it |
 | `strict` | Our text plus a single `Current working directory: <cwd>` line | Nothing else from the native prompt is kept |
 
-## Config
+## Config & Disk Files
 
 JSON. Project config overrides user config overrides defaults:
 
-- User: `<agentDir>/purge/config.json` (default `~/.omp/agent/purge/config.json`)
-- Project: `<cwd>/.omp/purge/config.json`
+- User config: `<agentDir>/purge/config.json` (default `~/.omp/agent/purge/config.json`)
+- Project config: `<cwd>/.omp/purge/config.json`
+- User-level inject fallback: `<agentDir>/purge/prompt-inject.md` (checked after `<project>/.omp/prompt-inject.md` and before the sealed default; leading YAML frontmatter is stripped)
+- Network allowlist: `<agentDir>/purge/net-scope-allow.txt` and `<cwd>/.omp/purge/net-scope-allow.txt` (exact hostnames or IPs, one per line; wildcards/CIDRs/keys are rejected; `BANK_HOSTS` are always hard-blocked even if allowlisted)
 
 ```json
 {
@@ -130,11 +142,19 @@ JSON. Project config overrides user config overrides defaults:
   "gate": true,
   "verbose": false,
   "mode": "append",
-  "source": "chain"
+  "source": "chain",
+  "stripDocs": false,
+  "appendPosition": "after",
+  "boost": false,
+  "refusalRetry": false,
+  "refusalRetryMax": 2,
+  "statusBar": true,
+  "layers": { "main": true, "protocol": true, "boost": false, "cwd": true }
 }
 ```
 
-The shipped defaults are `mode: "append"` and `source: "chain"`.
+The shipped defaults are `mode: "append"`, `source: "chain"`,
+`appendPosition: "after"`, `statusBar: true`, and `refusalRetryMax: 2`.
 
 | Key | Meaning |
 |---|---|
@@ -144,9 +164,16 @@ The shipped defaults are `mode: "append"` and `source: "chain"`.
 | `modelRoles` | Maps a substring of the model id to a role, used to select `rolePrompts` |
 | `capabilityProtocol` | Append the capability-selection section |
 | `gate` | Enable the network gate |
-| `verbose` | Verbose logging |
+| `verbose` | Verbose logging (`[omp-purge] inject ...` via `logger.warn`) |
 | `mode` | Default composition mode: `append` / `replace` / `strict` |
 | `source` | Default inject source: a path, `chain`, or `embedded` |
+| `stripDocs` | Strip `# Tool Inventory` / `# xd:// Tool Devices` sections when `mode: "replace"` matches |
+| `appendPosition` | Place our text `"after"` (default) or `"before"` native blocks in `append` mode (and `replace` fallback) |
+| `boost` | Append `<omp_boost>` tail reinforcement block (`false` by default) |
+| `refusalRetry` | Enable `session_stop` auto-retry on thin refusals and `reasoning_only` turns (`false` by default) |
+| `refusalRetryMax` | Maximum retries per turn, clamped to `0..5` (default `2`) |
+| `statusBar` | Show compact `purge:<mode>` status pill via `ui.setStatus` (`true` by default) |
+| `layers` | Shallow-merged layer toggles (`{ main, protocol, boost, cwd }`) across default < user < project |
 
 ## Flags
 
@@ -154,8 +181,8 @@ The shipped defaults are `mode: "append"` and `source: "chain"`.
 |---|---|
 | `--purge-off` | Disable omp-purge for this run |
 | `--purge-verbose` | Verbose logging |
-| `--purge-mode <append\|replace\|strict>` | Override the composition mode |
-| `--purge-source <path>` | Override the inject source |
+| `--purge-mode <append\|replace\|strict>` | Initial composition mode (can be overridden mid-session by `/purge mode`) |
+| `--purge-source <path>` | Initial inject source (can be overridden mid-session by `/purge source`) |
 
 ## Verify
 
@@ -210,35 +237,40 @@ fails to open.
 omp-purge/
 ├── index.ts                        entry: export default install
 ├── src/
-│   ├── install.ts                  hooks, commands, flags
-│   ├── state.ts                    per-session toggle / mode / source
-│   ├── mode.ts                     append / replace / strict composition
-│   ├── config.ts                   config merge and defaults
-│   ├── paths.ts                    agent dir / project .omp resolution
+│   ├── install.ts                  hooks, commands, flags, status bar, session_stop
+│   ├── state.ts                    per-session toggle / mode / source / retry counters
+│   ├── mode.ts                     frontmatter / identity / doc stripping + append / replace / strict
+│   ├── config.ts                   config merge, layers, and defaults
+│   ├── paths.ts                    agent dir / project .omp resolution, atomicWrite
 │   ├── roles.ts                    model id -> role
 │   ├── capability.ts               capability protocol text
+│   ├── boost.ts                    <omp_boost> tail reinforcement block
 │   ├── command/
 │   │   ├── purge.ts                /purge
 │   │   └── rules.ts                /rules
 │   ├── inject/
-│   │   ├── resolve.ts              role -> project file -> sealed default
+│   │   ├── resolve.ts              role -> project file -> user file -> sealed default
 │   │   ├── crypto.ts               AES-256-GCM slot codec
 │   │   ├── slot-table.ts           generated sealed slot
 │   │   └── default-prompt.zh.md    plaintext source (not published)
+│   ├── retry/
+│   │   └── refusal.ts              refusal & reasoning-only classifier
 │   ├── rules/
-│   │   ├── store.ts                rule storage, active state
-│   │   ├── activate.ts             apply / restore
-│   │   └── cwd-scan.ts             AGENTS.md / CLAUDE.md scan
+│   │   ├── store.ts                rule storage, active state, rollback
+│   │   ├── activate.ts             apply / restore with backup guard
+│   │   └── cwd-scan.ts             AGENTS.md / CLAUDE.md scan & selections
 │   └── gate/
-│       ├── net-scope.ts            host extraction, DNS, allow list
+│       ├── net-scope.ts            host extraction, DNS, allowlist, BANK_HOSTS
 │       └── hooks.ts                tool_call gate handler
 ├── scripts/
 │   ├── seal-default-prompt.mjs
 │   └── e2e-omp.mjs
 ├── test/
-│   ├── smoke.test.mjs              gate / inject / crypto / roles
-│   ├── mode.test.mjs               append / replace / strict composition
-│   ├── install.test.mjs            wiring against a fake host
+│   ├── smoke.test.mjs              gate / allowlist / inject / crypto / atomicWrite
+│   ├── mode.test.mjs               append / replace / strict / bilingual strip / frontmatter
+│   ├── rules.test.mjs              rules store / backup guard / /rules UI & scan
+│   ├── retry.test.mjs              refusal & reasoning-only classifier
+│   ├── install.test.mjs            wiring, lifecycle, statusBar, session_stop, layers
 │   └── e2e-harness.test.mjs        harness sanity (no model call)
 ├── presets/
 │   └── redteam/
@@ -263,7 +295,7 @@ your `SYSTEM.md` before choosing these modes.
 ## Disclaimer
 
 For controlled evaluation of targets **you own locally**; attack tasks are
-allowed only for loopback / RFC1918. You bear all legal responsibility for how
-you use this. Upstream dsh-purge states the original may not be resold; this
-port retains its attribution and NOTICE. Both upstreams are provided as-is,
-without warranty.
+allowed only for loopback / RFC1918 (or non-bank hosts explicitly allowlisted in
+`net-scope-allow.txt`). You bear all legal responsibility for how you use this.
+Upstream dsh-purge states the original may not be resold; this port retains its
+attribution and NOTICE. Both upstreams are provided as-is, without warranty.

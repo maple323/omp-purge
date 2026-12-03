@@ -4,55 +4,67 @@ Copyright 2026 maple323
 This product is a derivative work. Portions are derived from:
 
   dsh-purge
-  Copyright 2026 YuJunZhiXue
+  Copyright 2026 YuJunZhiXue (and v1.7.26 enhancements by kingcharleslzy-ai)
   Source: https://github.com/YuJunZhiXue/dsh-purge
+          https://github.com/kingcharleslzy-ai/dsh-purge
   Licensed under the Apache License, Version 2.0.
 
-  Source of: the prompt injection chain, the rule sets, the network gate,
-  the capability protocol, and the sealed-slot codec.
+  Source of: the prompt injection chain, the rule sets (including backup
+  overwrite guard and transactional rollback), the network gate (including
+  BANK_HOSTS hard-block and net-scope-allow.txt allowlist), the capability
+  protocol, the <omp_boost> tail block, refusal & reasoning-only retry
+  recovery, Windows-hardened atomicWrite, and the sealed-slot codec.
 
-  pi-purge
-  Copyright ZiChuanLan
+  pi-purge / agent-purge & @fish-under-sea/magpie-purge
+  Copyright ZiChuanLan and @fish-under-sea/magpie-purge contributors
   Source: https://github.com/ZiChuanLan/pi-purge
+          https://github.com/ZiChuanLan/agent-purge
   Licensed under the MIT License.
 
   Source of: the /purge command concept, the three composition modes
-  (append / replace / strict), the per-session toggle, and the
-  "identity segment stripped / fall back to append when unmatched" behavior.
+  (append / replace / strict), the per-session toggle, bilingual
+  SELF && NAMED identity stripping, leading YAML frontmatter stripping,
+  appendPosition ("before" / "after"), and status-bar visibility UX.
 
-This project adapts both upstreams to the Oh My Pi (OMP) coding agent as a
+This project adapts these upstreams to the Oh My Pi (OMP) coding agent as a
 native TypeScript extension. It replaces neither upstream's host layer; the
 "Not ported" list below records what has no OMP equivalent.
 
 Ported / adapted modules (mapping to upstream sources):
 
-  dsh-purge:
+  dsh-purge (YuJunZhiXue & kingcharleslzy-ai v1.7.26):
   upstream lib/rules.js               -> src/rules/store.ts
                                          src/rules/activate.ts
                                          src/rules/cwd-scan.ts
   upstream lib/net-scope.js           -> src/gate/net-scope.ts
                                          src/gate/hooks.ts
   upstream lib/capability-protocol.js -> src/capability.ts
+  upstream lib/boost.js               -> src/boost.ts
+  upstream lib/refusal-retry.js & PR #347
+                                      -> src/retry/refusal.ts
   upstream lib/table-key.js           -> src/inject/crypto.ts
   upstream lib/table-read.js          -> src/inject/crypto.ts
   upstream lib/core.js
-    (normalizeOverride / hashOverride
-     / resolveInjectText / readPromptInjectFileSync)
+    (normalizeOverride / hashOverride /
+     resolveInjectText / atomicWrite /
+     readPromptInjectFileSync)
                                       -> src/inject/resolve.ts
                                          src/paths.ts
   upstream lib/default-prompt-inject.zh.md
                                       -> src/inject/default-prompt.zh.md
                                          (sealed into src/inject/slot-table.ts)
 
-  pi-purge:
+  pi-purge / agent-purge / @fish-under-sea/magpie-purge:
   /purge command + append/replace/strict composition
                                       -> src/mode.ts
                                          src/command/purge.ts
-  per-session toggle / purge status   -> src/command/purge.ts
-                                         src/mode.ts
+  bilingual SELF && NAMED stripIdentity,
+  stripFrontmatter, appendPosition    -> src/mode.ts
+  per-session toggle, status pill UX  -> src/command/purge.ts
+                                         src/install.ts
 
 Not ported (DSH-specific, no OMP equivalent):
   host JS source patching (ALL_PATCHES), shim injection, host restart,
   update checks, the Cordis web/desktop dock UI.
 
-Both upstream works are distributed WITHOUT ANY WARRANTY. See LICENSE.
+All upstream works are distributed WITHOUT ANY WARRANTY. See LICENSE.

@@ -9,6 +9,7 @@ import { atomicWrite, exists, readText } from "../paths.ts";
 import {
   BACKUP_SUFFIX,
   RULE_TARGETS,
+  collectRuleContents,
   readActive,
   readRule,
   readRuleMeta,
@@ -27,7 +28,7 @@ export function activateRule(cwd: string, id: string): RuleMeta {
   const backup = `${target}${BACKUP_SUFFIX}`;
   if (!exists(backup)) {
     const existing = readText(target);
-    if (existing && existing.trim()) {
+    if (existing.trim() && !collectRuleContents(cwd).has(existing.replace(/\r\n/g, "\n"))) {
       // 只在原文件非空且不是我们自己的规则时备份。
       atomicWrite(backup, existing);
     }

@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 /** 用户 agent 目录。 */
 export function agentDir(): string {
@@ -36,6 +37,18 @@ export function promptInjectPath(cwd: string): string {
   return path.join(projectOmpDir(cwd), "prompt-inject.md");
 }
 
+export function userPromptInjectPath(): string {
+  return path.join(agentDir(), "purge", "prompt-inject.md");
+}
+
+export function userAllowFilePath(): string {
+  return path.join(agentDir(), "purge", "net-scope-allow.txt");
+}
+
+export function projectAllowFilePath(cwd: string): string {
+  return path.join(projectOmpDir(cwd), "purge", "net-scope-allow.txt");
+}
+
 export function agentsMdPath(cwd: string): string {
   return path.join(projectOmpDir(cwd), "AGENTS.md");
 }
@@ -60,12 +73,39 @@ export function exists(fp: string): boolean {
   }
 }
 
-/** 原子写：先写临时文件再 rename，避免半写坏。 */
+const RETRY_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const MAX_RENAME_RETRIES = 5;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** 原子写：先写临时文件再 rename，避免半写坏；Windows 锁冲突时退避重试。 */
 export function atomicWrite(fp: string, text: string): void {
   ensureDir(path.dirname(fp));
-  const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, text, "utf8");
-  fs.renameSync(tmp, fp);
+  const tmp = `${fp}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text, "utf8");
+    for (let i = 0; ; i++) {
+      try {
+        fs.renameSync(tmp, fp);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (!code || !RETRY_RENAME_CODES.has(code) || i >= MAX_RENAME_RETRIES) {
+          throw err;
+        }
+        sleepSync(50 * (i + 1));
+      }
+    }
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
 }
 
 export function normalizeText(text: unknown): string {

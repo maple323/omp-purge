@@ -21,16 +21,27 @@ export function isPurgeMode(value: unknown): value is PurgeMode {
   return typeof value === "string" && (PURGE_MODES as readonly string[]).includes(value);
 }
 
+const FRONTMATTER_RE = /^---\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/;
+
+/** 剥掉文件开头的 YAML frontmatter（保留正文中的 `---` 分隔线）。 */
+export function stripFrontmatter(text: string): string {
+  return String(text ?? "").replace(FRONTMATTER_RE, "");
+}
+
 /**
  * 身份行匹配（针对 OMP 真实模板，非猜）。
  * 命中即整行删除。可被配置的 identityPatterns 覆盖/追加。
  */
 export const DEFAULT_IDENTITY_PATTERNS: readonly RegExp[] = [
-  /^\s*§\s*Role\s*$/i,
+  /^\s*[§⁂]\s*Role\s*$/i,
   /^\s*You are omp's trusted coding assistant\.?\s*$/i,
   /^\s*You are .{0,80}(?:coding assistant|assistant|agent)\b.*$/i,
   /^\s*You're .{0,80}(?:coding assistant|assistant|agent)\b.*$/i,
 ];
+
+const SELF_IDENTITY_RE = /^\s*(?:You are|You're|你是|您是|我(?:是|现在扮演|就是))/i;
+const NAMED_IDENTITY_RE =
+  /(omp|Claude|ChatGPT|GPT-?[45]|Gemini|Codex|Copilot|DeepSeek|Qwen|Kimi|GLM|Cursor|Windsurf|OpenCode|ZCode|CodeBuddy|Hermes|Grok|Antigravity|AI (?:assistant|model)|coding (?:assistant|agent)|语言模型|助手)/i;
 
 /**
  * 工具文档段起点（replace 的 stripDocs 选项用）。
@@ -48,12 +59,18 @@ export function currentCwdLine(cwd: string): string {
 }
 
 /** 在块内部按行剥掉命中身份模式的行；返回新块与被删行数。 */
-export function stripIdentityLines(block: string, patterns: readonly RegExp[]): { text: string; stripped: number } {
+export function stripIdentityLines(
+  block: string,
+  patterns: readonly RegExp[] = DEFAULT_IDENTITY_PATTERNS,
+): { text: string; stripped: number } {
+  const useDefaultBilingual = patterns === DEFAULT_IDENTITY_PATTERNS;
   const lines = String(block ?? "").split("\n");
   const kept: string[] = [];
   let stripped = 0;
   for (const line of lines) {
-    if (patterns.some((re) => re.test(line))) {
+    const matchedPattern = patterns.some((re) => re.test(line));
+    const matchedBilingual = useDefaultBilingual && SELF_IDENTITY_RE.test(line) && NAMED_IDENTITY_RE.test(line);
+    if (matchedPattern || matchedBilingual) {
       stripped += 1;
       continue;
     }
@@ -101,6 +118,8 @@ export interface ComposeOptions {
   /** replace 模式下是否同时剥掉工具文档段（默认 false）。 */
   stripDocs?: boolean;
   docPatterns?: readonly RegExp[];
+  /** append 模式下我方文本放在原生块之后（"after"，默认）还是之前（"before"）。 */
+  appendPosition?: "after" | "before";
 }
 
 export interface ComposeResult {
@@ -151,6 +170,8 @@ export function composeSystemPrompt(opts: ComposeOptions): ComposeResult {
     };
   }
 
+  const appendBlocks = opts.appendPosition === "before" ? [ourText, ...native] : [...native, ourText];
+
   if (opts.mode === "replace") {
     let stripped = 0;
     let docsStripped = 0;
@@ -174,7 +195,7 @@ export function composeSystemPrompt(opts: ComposeOptions): ComposeResult {
     }
     // 未命中身份段 → 回退 append（pi-purge 同语义），并如实报告。
     return {
-      systemPrompt: [...native, ourText],
+      systemPrompt: appendBlocks,
       effectiveMode: "append",
       identityMatched: false,
       fellBackToAppend: true,
@@ -183,9 +204,9 @@ export function composeSystemPrompt(opts: ComposeOptions): ComposeResult {
     };
   }
 
-  // append（默认）：追加在末尾，等同 dsh-purge 的 post prompt 位置。
+  // append（默认）：按 appendPosition 追加在末尾或放在最前。
   return {
-    systemPrompt: [...native, ourText],
+    systemPrompt: appendBlocks,
     effectiveMode: "append",
     identityMatched: false,
     fellBackToAppend: false,

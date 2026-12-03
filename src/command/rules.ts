@@ -7,6 +7,7 @@
  *   /rules create <id> [target]  新建规则；正文由编辑器采集，无 UI 时只给落盘指引
  *   /rules delete <id>           删除规则（active 时一并清掉 state）
  *   /rules reset                 用备份还原目标文件并清除 active
+ *   /rules scan                  扫描工作区 AGENTS.md / CLAUDE.md 指令文件
  *   /rules help                  用法
  *
  * 规则存储与激活的全部语义在 src/rules/store.ts、src/rules/activate.ts 中，
@@ -29,15 +30,22 @@ import {
   validTarget,
 } from "../rules/store.ts";
 import { activateRule, resetToOriginal } from "../rules/activate.ts";
+import { scanCwdInstructions, readCwdSelections } from "../rules/cwd-scan.ts";
 
 type NotifyLevel = "info" | "warning" | "error";
 type Notify = (message: string, level?: NotifyLevel) => void;
 
+export interface AutocompleteItem {
+  value: string;
+  label: string;
+  description?: string;
+}
+
 /** 命令上下文里本模块用到的成员（结构化声明，不依赖上游类型）。 */
 interface CommandUi {
   notify?: (message: string, level: NotifyLevel) => void;
-  editor?: (options?: unknown) => unknown;
-  input?: (options?: unknown) => unknown;
+  editor?: (title: string, prefill?: string, dialogOptions?: unknown) => unknown;
+  input?: (title: string, placeholder?: string, dialogOptions?: unknown) => unknown;
 }
 
 interface CommandContext {
@@ -47,7 +55,7 @@ interface CommandContext {
 
 interface CommandRegistration {
   description?: string;
-  getArgumentCompletions?: (partial: string) => string[] | undefined;
+  getArgumentCompletions?: (partial: string) => AutocompleteItem[] | null;
   handler: (args: string, ctx: CommandContext) => Promise<void> | void;
 }
 
@@ -62,7 +70,16 @@ export interface RulesCommandOptions {
   warn: (message: string) => void;
 }
 
-const SUBCOMMANDS = ["list", "use", "create", "delete", "reset", "help"] as const;
+const SUBCOMMANDS = ["list", "use", "create", "delete", "reset", "scan", "help"] as const;
+const SUBCOMMAND_DESC: Record<(typeof SUBCOMMANDS)[number], string> = {
+  list: "列出规则、目标文件与同步状态",
+  use: "激活规则（写入目标 context-file，原文件先备份）",
+  create: "新建规则（编辑器采集正文）",
+  delete: "删除规则",
+  reset: "还原目标文件并清除 active",
+  scan: "扫描工作区 AGENTS.md / CLAUDE.md 指令文件",
+  help: "显示帮助",
+};
 const DEFAULT_TARGET = "AGENTS.md";
 /** notify 是多行文本，控制总行数避免刷屏。 */
 const MAX_LIST_LINES = 30;
@@ -75,6 +92,7 @@ const USAGE = [
   "  /rules create <id> [target]  新建规则；target = AGENTS.md | CLAUDE.md（默认 AGENTS.md）",
   "  /rules delete <id>           删除规则",
   "  /rules reset                 还原目标文件并清除 active",
+  "  /rules scan                  扫描 cwd → 仓库根的 AGENTS.md / CLAUDE.md 文件",
   "  /rules help                  显示本帮助",
 ].join("\n");
 
@@ -88,13 +106,16 @@ export function registerRulesCommand(pi: AnyExtensionAPI, opts: RulesCommandOpti
   }
 
   pi.registerCommand("rules", {
-    description: "omp-purge 规则集：list / use / create / delete / reset / help",
-    getArgumentCompletions(partial: string): string[] | undefined {
-      const p = partial.trim();
+    description: "omp-purge 规则集：list / use / create / delete / reset / scan / help",
+    getArgumentCompletions(partial: string): AutocompleteItem[] | null {
+      const raw = String(partial ?? "");
       // 只补全第一个词（子命令）；补全回调拿不到 ctx/cwd，规则 id 不在此补全。
-      if (p.includes(" ")) return undefined;
-      const hits = SUBCOMMANDS.filter((s) => s.startsWith(p.toLowerCase()));
-      return hits.length > 0 ? [...hits] : undefined;
+      if (raw.includes(" ")) return null;
+      const p = raw.trim().toLowerCase();
+      const hits = SUBCOMMANDS.filter((s) => s.startsWith(p));
+      return hits.length > 0
+        ? hits.map((s) => ({ value: s, label: s, description: SUBCOMMAND_DESC[s] }))
+        : null;
     },
     async handler(args: string, ctx: CommandContext): Promise<void> {
       const notify = makeNotify(ctx, log, warn);
@@ -168,6 +189,10 @@ async function dispatch(
     case "reset":
       requireArgCount(rest, 0, "reset");
       handleReset(cwd, notify);
+      return;
+    case "scan":
+      requireArgCount(rest, 0, "scan");
+      handleScan(cwd, notify);
       return;
     case "help":
       requireArgCount(rest, 0, "help");
@@ -285,15 +310,15 @@ async function captureBody(
   const input = typeof ui?.input === "function" ? ui.input : null;
   if (!editor && !input) return { kind: "unavailable" };
 
-  // 优先多行编辑器，失败退回单行 input。
+  // 优先多行编辑器；仅当 editor 缺失或调用抛错（返回 undefined）时退回单行 input。
   if (editor) {
-    const result = await tryCapture(editor, title, true);
+    const result = await tryCapture(editor, title);
     if (result !== undefined) {
       return result === null ? { kind: "cancelled" } : { kind: "text", text: result };
     }
   }
   if (input) {
-    const result = await tryCapture(input, title, false);
+    const result = await tryCapture(input, title);
     if (result !== undefined) {
       return result === null ? { kind: "cancelled" } : { kind: "text", text: result };
     }
@@ -303,31 +328,28 @@ async function captureBody(
 }
 
 /**
- * 调用上游 UI 采集函数。上游未约定参数形状，先按 { title, initialValue } 传，
- * 失败再试无参调用。
- * 返回 undefined = 调用本身失败（可换下一个入口）；null = 用户取消 / 正文为空；
+ * 调用上游 UI 采集函数（OMP >=19 位置参数签名：editor(title, prefill?) / input(title, placeholder?)）。
+ * 先按位置参数 fn(title, "") 调用：若正常返回（含用户取消/Esc 返回 undefined 或空串），
+ * 立即返回结果，不重开也不再调用 fn()；仅在 fn(title, "") 抛错时才退回无参 fn()。
+ * 返回 undefined = 调用本身抛错（可换下一个入口）；null = 用户取消 / 正文为空；
  * string = 采集成功。
  */
 async function tryCapture(
-  fn: (options?: unknown) => unknown,
+  fn: (title: string, extra?: string, dialogOptions?: unknown) => unknown,
   title: string,
-  multiline: boolean,
 ): Promise<string | null | undefined> {
-  const attempts: Array<() => unknown> = multiline
-    ? [() => fn({ title, initialValue: "" }), () => fn()]
-    : [() => fn({ title }), () => fn()];
-  let invoked = false;
-  for (const call of attempts) {
-    try {
-      const out = await call();
-      invoked = true;
-      const text = normalizeBody(out);
-      if (text !== null) return text;
-    } catch {
-      /* 换下一种调用形状 */
-    }
+  try {
+    const out = await fn(title, "");
+    return normalizeBody(out);
+  } catch {
+    /* 位置参数调用抛错时退回无参调用 */
   }
-  return invoked ? null : undefined;
+  try {
+    const out = await (fn as () => unknown)();
+    return normalizeBody(out);
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizeBody(value: unknown): string | null {
@@ -360,6 +382,29 @@ function handleReset(cwd: string, notify: Notify): void {
       section(`已跳过（存在非规则改动）(${result.skipped.length})`, result.skipped),
     ].join("\n"),
   );
+}
+
+function handleScan(cwd: string, notify: Notify): void {
+  const candidates = scanCwdInstructions(cwd);
+  const selections = new Set(readCwdSelections(cwd));
+  if (candidates.length === 0) {
+    notify(`cwd 扫描 (${cwd})：未发现 AGENTS.md / CLAUDE.md 指令文件`);
+    return;
+  }
+  const lines: string[] = [];
+  lines.push(`cwd 指令扫描 — 发现 ${candidates.length} 个文件 (${cwd})`);
+  const budget = Math.max(1, MAX_LIST_LINES - 2);
+  const shown = candidates.slice(0, budget);
+  for (const c of shown) {
+    const selected = selections.has(c.path);
+    const mark = selected ? "*" : " ";
+    const state = selected ? "已选" : "未选";
+    lines.push(`${mark} [${c.scope}] ${c.path} (${formatSize(c.size)}, ${state})`);
+  }
+  if (candidates.length > shown.length) {
+    lines.push(`... ${candidates.length - shown.length} more`);
+  }
+  notify(lines.join("\n"));
 }
 
 function errMsg(e: unknown): string {

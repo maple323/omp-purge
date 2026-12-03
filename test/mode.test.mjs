@@ -8,6 +8,7 @@ import {
   composeSystemPrompt,
   stripIdentityLines,
   stripDocSections,
+  stripFrontmatter,
   currentCwdLine,
   isPurgeMode,
   DEFAULT_IDENTITY_PATTERNS,
@@ -20,6 +21,16 @@ const OMP_BLOCK = [
   "RFC 2119 keywords: MUST, REQUIRED.",
   "",
   "§ Role",
+  "You are omp's trusted coding assistant.",
+  "",
+  "# Engineering",
+  "- Correctness first.",
+].join("\n");
+
+// OMP 19.4.1（去掉了 "§ Role"，保留身份行）
+const OMP_19_4_1_BLOCK = [
+  "RFC 2119 keywords: MUST, REQUIRED.",
+  "",
   "You are omp's trusted coding assistant.",
   "",
   "# Engineering",
@@ -47,6 +58,36 @@ test("append: 我方文本追加在原生块之后（dsh-purge 的 post-prompt �
   assert.equal(r.strippedLines, 0);
 });
 
+test("appendPosition: before vs after", () => {
+  const after = composeSystemPrompt({
+    mode: "append",
+    ourText: "PERSONA",
+    nativePrompt: [OMP_BLOCK],
+    cwd: "C:/lab",
+    appendPosition: "after",
+  });
+  assert.deepEqual(after.systemPrompt, [OMP_BLOCK, "PERSONA"]);
+
+  const before = composeSystemPrompt({
+    mode: "append",
+    ourText: "PERSONA",
+    nativePrompt: [OMP_BLOCK],
+    cwd: "C:/lab",
+    appendPosition: "before",
+  });
+  assert.deepEqual(before.systemPrompt, ["PERSONA", OMP_BLOCK]);
+
+  const replaceFallbackBefore = composeSystemPrompt({
+    mode: "replace",
+    ourText: "PERSONA",
+    nativePrompt: ["no identity line"],
+    cwd: "C:/lab",
+    appendPosition: "before",
+  });
+  assert.equal(replaceFallbackBefore.fellBackToAppend, true);
+  assert.deepEqual(replaceFallbackBefore.systemPrompt, ["PERSONA", "no identity line"]);
+});
+
 test("append: ourText 为空时不改写", () => {
   const r = composeSystemPrompt({ mode: "append", ourText: "", nativePrompt: [OMP_BLOCK], cwd: "C:/lab" });
   assert.deepEqual(r.systemPrompt, [OMP_BLOCK]);
@@ -70,6 +111,22 @@ test("replace: 剥掉真实身份行，我方文本放最前", () => {
   assert.equal(r.strippedLines, 2);
 });
 
+test("replace: OMP 19.4.1 无 '§ Role' 仍能剥掉身份行", () => {
+  const r = composeSystemPrompt({
+    mode: "replace",
+    ourText: "PERSONA",
+    nativePrompt: [OMP_19_4_1_BLOCK],
+    cwd: "C:/lab",
+  });
+  assert.equal(r.effectiveMode, "replace");
+  assert.equal(r.identityMatched, true);
+  assert.equal(r.fellBackToAppend, false);
+  assert.equal(r.strippedLines, 1);
+  assert.equal(r.systemPrompt[0], "PERSONA");
+  assert.ok(!r.systemPrompt[1].includes("You are omp's trusted coding assistant."));
+  assert.ok(r.systemPrompt[1].includes("# Engineering"));
+});
+
 test("replace: 未命中身份段 → 回退 append 并标记", () => {
   const r = composeSystemPrompt({
     mode: "replace",
@@ -90,10 +147,49 @@ test("strict: 仅我方文本 + cwd 行", () => {
   assert.equal(r.systemPrompt[1], "Current working directory: C:/lab");
 });
 
-test("stripIdentityLines: 多块内部手术，计数正确", () => {
+test("stripIdentityLines: 多块内部手术与中英双语 SELF && NAMED 剥离（不误伤正常叙述）", () => {
   const a = stripIdentityLines("x\nYou are a helpful assistant.\ny\n§ Role\nz", DEFAULT_IDENTITY_PATTERNS);
   assert.equal(a.stripped, 2);
   assert.equal(a.text, "x\ny\nz");
+
+  const bilingual = [
+    "我是 Claude 助手，负责安全审计。",
+    "You are DeepSeek AI assistant.",
+    "你是 Cursor 编程助手。",
+    "Claude is a model name mentioned in normal documentation.",
+    "这里讨论如何配置一个助手工具。",
+    "Keep this line.",
+  ].join("\n");
+  const b = stripIdentityLines(bilingual);
+  assert.equal(b.stripped, 3);
+  assert.equal(
+    b.text,
+    [
+      "Claude is a model name mentioned in normal documentation.",
+      "这里讨论如何配置一个助手工具。",
+      "Keep this line.",
+    ].join("\n"),
+  );
+});
+
+test("stripFrontmatter: 剥掉开头 YAML frontmatter，保留正文 --- 分隔线", () => {
+  const doc = [
+    "---",
+    "name: redteam",
+    "description: test persona",
+    "---",
+    "",
+    "# Heading",
+    "Paragraph one.",
+    "",
+    "---",
+    "",
+    "Paragraph two.",
+  ].join("\n");
+  const stripped = stripFrontmatter(doc);
+  assert.equal(stripped.startsWith("# Heading") || stripped.startsWith("\n# Heading"), true);
+  assert.equal(stripped.includes("name: redteam"), false);
+  assert.equal(stripped.includes("\n---\n"), true);
 });
 
 test("stripDocSections: 从标题剥到下一个顶级标题", () => {
